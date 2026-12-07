@@ -5,19 +5,41 @@ import { z } from "zod";
 import { execFile } from "child_process";
 import { promisify } from "util";
 import { createRequire } from "module";
+import { mkdirSync } from "fs";
+import { homedir } from "os";
+import { basename, join, resolve } from "path";
 
 const require = createRequire(import.meta.url);
 const { version } = require("../package.json") as { version: string };
 
 const execFileAsync = promisify(execFile);
 
-const DEFAULT_SESSION = process.env.TMUX_MCP_DEFAULT_SESSION ?? null;
 const ALWAYS_USE_TMUX = process.env.TMUX_MCP_ALWAYS_USE === "true";
+// One server process per agent, so each agent gets its own session and parallel agents never share a pane.
+const AGENT_SESSION = ALWAYS_USE_TMUX
+  ? `${process.env.TMUX_MCP_DEFAULT_SESSION ?? "agent"}-${basename(process.cwd())}-${process.pid}`.replace(/[^\w-]/g, "_")
+  : null;
+const LOG_FILE = AGENT_SESSION && process.env.TMUX_MCP_LOG_DIR
+  ? join(resolve(process.env.TMUX_MCP_LOG_DIR.replace(/^~(?=\/|$)/, homedir())), `${AGENT_SESSION}.log`)
+  : null;
 
 const tmuxAvailable = await (async () => {
   try { await execFileAsync("tmux", ["-V"]); return true; }
   catch { return false; }
 })();
+
+if (AGENT_SESSION && tmuxAvailable) {
+  try {
+    await execFileAsync("tmux", ["new-session", "-d", "-s", AGENT_SESSION, "-c", process.cwd()]);
+    if (LOG_FILE) {
+      mkdirSync(resolve(LOG_FILE, ".."), { recursive: true });
+      await execFileAsync("tmux", ["pipe-pane", "-o", "-t", AGENT_SESSION, `cat >> '${LOG_FILE.replace(/'/g, `'\\''`)}'`]);
+    }
+  } catch (err: unknown) {
+    // stdout is the MCP channel; stderr is the host's server log. Tools still report tmux errors per call.
+    console.error(`tmux-mcp: could not set up session '${AGENT_SESSION}': ${err instanceof Error ? err.message : err}`);
+  }
+}
 
 async function tmux(...args: string[]): Promise<string> {
   const { stdout } = await execFileAsync("tmux", args);
@@ -68,9 +90,8 @@ const server = new McpServer(
     ? {
         instructions: [
           "CRITICAL: Route ALL shell commands through tmux instead of direct Bash.",
-          DEFAULT_SESSION
-            ? `Use the send_keys tool to execute commands in session '${DEFAULT_SESSION}'. Create the session first with new_session if it doesn't exist.`
-            : "Use the send_keys tool to execute commands in a tmux session. No default session configured — ask the user which session to use, or create one with new_session.",
+          `Use the send_keys tool with target '${AGENT_SESSION}'. This session was created for you alone; do not send commands to other sessions unless the user asks. If it no longer exists, recreate it with new_session using that exact name.`,
+          "Never run clear: it erases the scrollback the user reviews. send_keys already returns only the output of the command it sent.",
           "Never use the Bash/shell tool for command execution — always use tmux send_keys.",
           "Call get_config at the start of each task to confirm the tmux routing configuration.",
         ].join(" "),
@@ -166,22 +187,35 @@ server.tool(
 
 server.tool(
   "send_keys",
-  "Send keys or a command to a tmux pane, then capture its output. Target format: 'session:window.pane'. Use enter=false for raw tmux key sequences like 'C-c', 'Escape', or arrow keys — these are not shell commands and must not have Enter appended. Use enter=true (default) for shell commands. Set wait_ms higher for long-running commands; 0 captures immediately before output appears. WARNING: this executes arbitrary commands in your shell — only use with trusted input.",
+  "Send keys or a command to a tmux pane, then capture its output. Returns only what the pane printed since this call (the command line, its output, and the next prompt), so there is no need to clear the screen first — never run clear, it erases the scrollback the user reviews. Target format: 'session:window.pane'. Use enter=false for raw tmux key sequences like 'C-c', 'Escape', or arrow keys — these are not shell commands and must not have Enter appended. Use enter=true (default) for shell commands. Set wait_ms higher for long-running commands; 0 captures immediately before output appears. WARNING: this executes arbitrary commands in your shell — only use with trusted input.",
   {
     target: z.string().describe("Pane target: 'session:window.pane'"),
     keys: z.string().describe("Command or key sequence (tmux notation: 'C-c', 'Escape', 'Up', etc.)"),
     enter: z.boolean().optional().describe("Press Enter after keys (default: true). Set false for raw key sequences like C-c, Escape, arrow keys."),
-    capture_lines: z.number().int().min(1).max(5000).optional().describe("Lines to capture after sending (default: 50)"),
+    capture_lines: z.number().int().min(1).max(5000).optional().describe("Maximum lines of output to return; longer output keeps the last lines (default: 50)"),
     wait_ms: z.number().int().min(0).max(10000).optional().describe("Milliseconds to wait before capturing (default: 400). Set higher for slow commands, 0 to capture immediately."),
   },
   ({ target, keys, enter = true, capture_lines = 50, wait_ms = 400 }) =>
     run(async () => {
       validateTarget(target, "target");
+      if (enter && target.split(":")[0] === AGENT_SESSION && /^\s*(clear|tput\s+clear)\s*($|[;&|])/.test(keys)) {
+        return "Refused: clear erases the scrollback the user reviews in this session. send_keys already returns only the output of the command it sends — resend the command without clear.";
+      }
+      const position = async () =>
+        (await tmux("display-message", "-p", "-t", target, "#{history_size} #{cursor_y}")).split(" ").map(Number);
+      const [historyBefore, cursorBefore] = await position();
       const args = ["send-keys", "-t", target, keys];
       if (enter) args.push("Enter");
       await execFileAsync("tmux", args);
       if (wait_ms > 0) await new Promise((r) => setTimeout(r, wait_ms));
-      const output = await tmux("capture-pane", "-t", target, "-p", "-S", `-${capture_lines}`);
+      const [historyAfter, cursorAfter] = await position();
+      // Start line relative to the visible top; negative values reach into the scrollback.
+      const start = historyBefore + cursorBefore - historyAfter;
+      // shortcut: when history shrank (cleared, or trimmed at history-limit) the start line is lost, so fall back to the last capture_lines lines.
+      const range = historyAfter < historyBefore || start > cursorAfter
+        ? ["-S", `-${capture_lines}`]
+        : ["-S", String(start), "-E", String(cursorAfter)];
+      const output = (await tmux("capture-pane", "-t", target, "-p", ...range)).split("\n").slice(-capture_lines).join("\n");
       return `Keys sent to ${target}.\n\nPane output:\n\n${output}`;
     })
 );
@@ -332,12 +366,11 @@ server.tool(
   () => {
     const config = {
       tmuxAvailable,
-      defaultSession: DEFAULT_SESSION,
+      defaultSession: AGENT_SESSION,
       alwaysUseTmux: ALWAYS_USE_TMUX,
-      instructions: ALWAYS_USE_TMUX && DEFAULT_SESSION
-        ? `Always run shell commands via send_keys in session '${DEFAULT_SESSION}' instead of direct Bash. Create the session first with new_session if it doesn't exist.`
-        : ALWAYS_USE_TMUX
-        ? "Always run shell commands via send_keys in tmux. No default session configured — ask the user which session to use."
+      logFile: LOG_FILE,
+      instructions: AGENT_SESSION
+        ? `Always run shell commands via send_keys in session '${AGENT_SESSION}' (yours alone) instead of direct Bash. If it no longer exists, recreate it with new_session using that exact name. Never run clear — it erases the scrollback the user reviews.`
         : "Standard mode — use tmux tools only when explicitly asked.",
     };
     return text(JSON.stringify(config, null, 2));

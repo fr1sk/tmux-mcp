@@ -6,7 +6,7 @@
 
 MCP server that gives AI assistants full visibility into your tmux sessions — browse sessions, windows, and panes, read terminal output, and send commands.
 
-**Watch your AI agent work in real-time.** Enable `TMUX_MCP_ALWAYS_USE` to force every shell command through a named tmux session instead of direct Bash — every command your AI runs appears live in your terminal, fully auditable.
+**Watch your AI agent work in real-time.** Enable `TMUX_MCP_ALWAYS_USE` to force every shell command through tmux instead of direct Bash — each agent gets its own tmux session, and every command it runs appears live in your terminal with full scrollback, fully auditable.
 
 Works with **Claude Code, OpenCode, Cursor, Windsurf**, and any MCP-compatible host.
 
@@ -85,7 +85,7 @@ Sends a command or key sequence to a pane and captures the result.
 | `capture_lines` | number | `50` | Lines to capture after sending |
 | `wait_ms` | number | `400` | Milliseconds to wait before capturing |
 
-Returns: confirmation + pane output after the command ran.
+Returns: confirmation + only what the pane printed since the call (the command line, its output, the next prompt), capped at `capture_lines` (keeps the last lines). Agents therefore never need to `clear` first; in the agent's own session a command starting with `clear` is refused, because on many systems `clear` also erases tmux scrollback.
 
 ### `new_session`
 Creates a new detached tmux session.
@@ -249,10 +249,21 @@ Set these in your MCP client config under `environment` to control agent behavio
 
 | Variable | Default | Description |
 |---|---|---|
-| `TMUX_MCP_DEFAULT_SESSION` | — | Session name the agent routes commands to when `alwaysUseTmux` is on |
 | `TMUX_MCP_ALWAYS_USE` | `false` | Set to `"true"` to route all shell commands through tmux instead of direct Bash |
+| `TMUX_MCP_DEFAULT_SESSION` | `agent` | Name prefix for the per-agent session (see below) |
+| `TMUX_MCP_LOG_DIR` | — | Directory to append each agent session's raw output to (`<session>.log`), so history survives a tmux restart |
 
-When both are set, the `get_config` tool returns an `instructions` field the agent uses to automatically route every shell command through `send_keys` in the configured session.
+With `TMUX_MCP_ALWAYS_USE` on, every server process — i.e. every agent instance — creates its own detached session at startup, named `<prefix>-<project dir>-<pid>` (e.g. `agent-myapp-48213`), in the directory the host started it in. Parallel agents never type into each other's pane. The server tells the agent the session name through MCP instructions and `get_config`.
+
+Sessions are not killed when the agent exits, so you can review them afterwards:
+
+```bash
+tmux ls                                 # find agent-<project>-<pid>
+tmux attach -t agent-myapp-48213        # scroll back with prefix + [ (or the mouse if `mouse on`)
+tmux kill-session -t agent-myapp-48213  # when done
+```
+
+tmux scrollback lives in memory and is capped by `history-limit` (default 2000 lines; raise it in `~/.tmux.conf`). For history that outlives the tmux server, set `TMUX_MCP_LOG_DIR` and read the log with `less -R`. The log only covers the session's first pane and contains everything printed, including secrets.
 
 Example (OpenCode):
 
@@ -264,7 +275,8 @@ Example (OpenCode):
       "command": ["tmux-mcp"],
       "environment": {
         "TMUX_MCP_ALWAYS_USE": "true",
-        "TMUX_MCP_DEFAULT_SESSION": "dev"
+        "TMUX_MCP_DEFAULT_SESSION": "dev",
+        "TMUX_MCP_LOG_DIR": "~/.local/state/tmux-mcp"
       }
     }
   }

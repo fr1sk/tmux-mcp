@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.5.0
+
+- **Breaking:** with `TMUX_MCP_ALWAYS_USE`, each server process (agent) now creates and owns its own session `<prefix>-<project dir>-<pid>`; `TMUX_MCP_DEFAULT_SESSION` is now the name prefix (default `agent`). Parallel agents no longer share a pane.
+- `send_keys` returns only the output produced since the call instead of the last N lines of the pane, so agents no longer need to `clear` (which erased tmux scrollback on terminals whose `clear` emits `ESC[3J`)
+- `send_keys` refuses commands starting with `clear` in the agent's own session
+- Added `TMUX_MCP_LOG_DIR` to append the agent session's output to `<session>.log` (survives tmux restarts)
+- `get_config` reports the agent session and log file
+
 ## 0.3.3
 
 - docs: highlight always-use-tmux agent observability feature in README
